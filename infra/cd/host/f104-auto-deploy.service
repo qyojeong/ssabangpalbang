@@ -1,0 +1,9 @@
+[Unit]
+Description=F104 automatic production release from successful Jenkins develop CI
+After=docker.service network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=ubuntu
+ExecStart=/usr/local/sbin/f104-auto-deploy --once
+TimeoutStartSec=2h

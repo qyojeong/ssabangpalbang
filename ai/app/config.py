@@ -226,7 +226,7 @@ class SttSettings:
             chunk_overlap_seconds=_env_int("STT_CHUNK_OVERLAP_SECONDS", 10),
             chunk_max_attempts=_env_int("STT_CHUNK_MAX_ATTEMPTS", 2),
             emit_segments=env_bool("STT_EMIT_SEGMENTS", False),
-            max_audio_seconds=_env_int("STT_MAX_AUDIO_SECONDS", 0),
+            max_audio_seconds=_env_int("STT_MAX_AUDIO_SECONDS", 0, minimum=0),
         )
         settings.validate()
         return settings

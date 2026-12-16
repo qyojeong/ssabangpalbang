@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# F104 develop auto-deploy, rebuilt 2026-12-16 (the original controller was lost with the host).
+# newest develop commit that Jenkins F104-backend-ci finished with SUCCESS and queued (<sha>.ready)
+#   -> stage images and the admin preview (tests already ran in CI) -> Flyway history gate
+#   -> (new migrations only) backup + isolated rehearsal -> replace app/ai -> health -> rollback on failure
+# The admin web is only checked here (private preview); publishing it stays a manual step.
+# Never touches postgres, compose files, env files or volumes. Only app and ai images are replaced.
+# Usage: f104-auto-deploy [--once | --check | --retry-failed]
+set -euo pipefail
+umask 077
+MODE=${1:---once}
+CFG=${F104_CFG:-/home/ubuntu/.config/ssabangpalbang-f104}
+CD=$CFG/cd
+STATUS=$CD/status
+REPO=$CD/repo.git
+PINS=$CD/f104-image-pins.compose.yml
+COMPOSE=${F104_COMPOSE:-/home/ubuntu/.local/bin/f104-compose}
+MANUAL_LOCK=${F104_MANUAL_LOCK:-/home/ubuntu/f104-incoming/.lock}
+GITLAB=https://lab.ssafy.com/s15-final/S15P31F104.git
+PUBLIC=https://k15f104.p.ssafy.io/actuator/health
+APP=ssabangpalbang-prod-app-1
+AI=ssabangpalbang-prod-ai-1
+PG=ssabangpalbang-prod-postgres-1
+JK=f104-jenkins-v2
+FLYWAY_IMAGE=flyway/flyway:11.7.2
+LABEL=org.opencontainers.image.revision
+export GIT_TERMINAL_PROMPT=0
+
+case "$MODE" in --once|--check|--retry-failed) ;; *) echo "usage: $0 [--once|--check|--retry-failed]"; exit 2 ;; esac
+mkdir -p "$STATUS"
+exec 8>"$CD/.auto-deploy.lock"; flock -n 8 || exit 0
+exec 9>"$MANUAL_LOCK"; flock -n 9 || { echo "MANUAL_DEPLOY_IN_PROGRESS"; exit 0; }
+
+say() { echo "$(date +%H:%M:%S) $*"; }
+dk() { sudo -n docker "$@"; }
+g() { git -c credential.helper= -c "credential.helper=store --file=$CD/git-credentials" "$@"; }
+rev_of() { dk inspect --format "{{index .Config.Labels \"$LABEL\"}}" "$1" 2>/dev/null || true; }
+image_of() { dk inspect --format '{{.Config.Image}}' "$1"; }
+
+# Same rules as infra/cd/ops/lib.sh jenkins_builds: the log ends with "Finished: SUCCESS", and both the .ready file
+# and the archived .f104-ci-sha hold the tested develop commit. No Jenkins or no CI success means no deployment.
+ci_builds() {
+  dk exec "$JK" sh -c 'cd /var/jenkins_home/jobs/F104-backend-ci/builds 2>/dev/null || exit 0
+    for b in $(ls -d [0-9]* 2>/dev/null | sort -rn | head -20); do
+      r=$(tail -n 5 "$b/log" 2>/dev/null | grep -a -o "Finished: [A-Z_]*" | tail -1 | cut -d" " -f2)
+      s=$(grep -a -o -m1 "Checking out Revision [0-9a-f]\{40\} (refs/remotes/origin/develop)" "$b/log" 2>/dev/null | cut -d" " -f4)
+      ready=NOT_READY
+      if [ -n "$s" ] && [ "$(cat "/var/jenkins_home/f104-cd/requests/$s.ready" 2>/dev/null)" = "$s" ] \
+         && [ "$(cat "$b/archive/.f104-ci-sha" 2>/dev/null)" = "$s" ]; then ready=READY; fi
+      echo "$b ${r:-RUNNING} ${s:--} $ready"
+    done' 2>/dev/null || true
+}
+CI=$(ci_builds)
+read -r BUILD SHA <<<"$(awk '$2 == "SUCCESS" { if (length($3) == 40 && $4 == "READY") print $1, $3; exit }' <<<"$CI")" || true
+if [[ ! "${SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+  if [ "$MODE" = --check ]; then echo "WAITING_FOR_CI_SUCCESS"; echo "${CI:-no CI builds}"; fi
+  exit 0
+fi
+S12=${SHA:0:12}
+LAST=$(cat "$STATUS/last-sha" 2>/dev/null || true)
+if [ "$MODE" = --check ]; then
+  echo "CI_SUCCESS_BUILD=$BUILD"; echo "CI_SUCCESS_SHA=$SHA"; echo "last_processed=$LAST"; echo "app_revision=$(rev_of $APP)"; echo "ai_revision=$(rev_of $AI)"
+  if [ -f "$STATUS/$SHA.failed" ]; then echo "failed=$(cat "$STATUS/$SHA.failed")"; fi
+  if [ "$SHA" = "$LAST" ]; then echo "UP_TO_DATE"; else echo "PENDING_DEPLOY"; fi
+  exit 0
+fi
+if [ "$SHA" = "$LAST" ]; then exit 0; fi
+if [ -f "$STATUS/$SHA.failed" ] && [ "$MODE" != --retry-failed ]; then exit 0; fi
+
+if [ -d "$REPO" ]; then
+  g -C "$REPO" fetch -q "$GITLAB" +refs/heads/develop:refs/heads/develop || { say "FETCH_FAILED (retry)"; exit 0; }
+else
+  g clone -q --bare --single-branch --branch develop "$GITLAB" "$REPO" || { say "CLONE_FAILED (retry)"; exit 0; }
+fi
+
+say "AUTO_DEPLOY_START $S12 (from ${LAST:0:12})"
+DONE=no
+TMP_PG=""
+W=$CD/work-$S12
+on_exit() {
+  local rc=$?
+  if [ -n "$TMP_PG" ]; then dk rm -f -v "$TMP_PG-flyway" "$TMP_PG" >/dev/null 2>&1 || true; fi
+  rm -rf "${W:?}"
+  # A failed commit is not retried every minute; a newer commit or --retry-failed continues.
+  if [ "$DONE" != yes ] && [ ! -f "$STATUS/$SHA.failed" ]; then echo "UNEXPECTED_ERROR rc=$rc" > "$STATUS/$SHA.failed"; fi
+}
+trap on_exit EXIT
+fail() { echo "$*" > "$STATUS/$SHA.failed"; say "AUTO_LIVE_RELEASE=FAIL SHA=$SHA $*"; exit 1; }
+finish() { echo "$SHA" > "$STATUS/last-sha"; rm -f "$STATUS/$SHA.failed"; DONE=yes; }
+rm -f "$STATUS/$SHA.failed"
+
+[ -n "$LAST" ] || fail "NO_BASELINE (status/last-sha is missing)"
+say "CI_SUCCESS_BUILD=$BUILD"; say "CI_SUCCESS_SHA=$SHA"
+git -C "$REPO" merge-base --is-ancestor "$SHA" refs/heads/develop || fail "CI_SHA_NOT_ON_DEVELOP"
+git -C "$REPO" merge-base --is-ancestor "$LAST" "$SHA" || fail "CI_SHA_NOT_AFTER_DEPLOYED_COMMIT"
+changed() { ! git -C "$REPO" diff --quiet "$LAST" "$SHA" -- "$@"; }
+NEW_APP=no; NEW_AI=no
+if changed backend; then NEW_APP=yes; fi
+if changed ai; then NEW_AI=yes; fi
+if changed infra/docker-compose.prod.yml infra/postgres infra/.env.prod.example media-gateway; then
+  say "NOTE infra or media-gateway changed: not applied automatically, review by hand"
+fi
+if [ "$NEW_APP$NEW_AI" = nono ] && ! changed admin; then finish; say "AUTO_LIVE_RELEASE=PASS SHA=$SHA (no service change)"; exit 0; fi
+
+mkdir -p "$W"
+git -C "$REPO" archive "$SHA" backend ai infra/cd/flyway_history_gate.py infra/nginx/install-admin-web.sh | tar -xf - -C "$W"
+
+if [ "$NEW_APP" = yes ]; then
+  # Gate first: a blocked migration is reported before the long build.
+  dk exec "$PG" sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -At -F "$(printf "\t")" -c "SELECT version, script, checksum, success FROM flyway_schema_history WHERE version IS NOT NULL ORDER BY installed_rank"' > "$W/history.tsv"
+  python3 "$W/infra/cd/flyway_history_gate.py" --history "$W/history.tsv" \
+    --migrations "$W/backend/src/main/resources/db/migration" > "$STATUS/$SHA.gate.log" 2>&1 || true
+  grep -q '^FLYWAY_GATE=PASS$' "$STATUS/$SHA.gate.log" || fail "FLYWAY_HISTORY_GATE_BLOCKED (see $SHA.gate.log)"
+  PENDING=$(sed -n 's/^PENDING_COUNT=//p' "$STATUS/$SHA.gate.log" | head -1)
+  say "PROD_FLYWAY=$(sed -n 's/^APPLIED_TOP_VERSION=//p' "$STATUS/$SHA.gate.log")"
+  say "SOURCE_FLYWAY=$(sed -n 's/^RELEASE_TOP_VERSION=//p' "$STATUS/$SHA.gate.log")"
+  # F104-backend-ci already ran the test suite for exactly this commit.
+  sed 's/clean test bootJar/clean bootJar/' "$W/backend/Dockerfile" > "$W/Dockerfile.app"
+  dk build --label "$LABEL=$SHA" -t "ssabangpalbang-backend:f104-$S12" -f "$W/Dockerfile.app" "$W/backend" > "$STATUS/$SHA.build-app.log" 2>&1 \
+    || fail "BACKEND_BUILD_FAILED (see $SHA.build-app.log)"
+  say "APP_IMAGE_STAGING=PASS NEW_MIGRATIONS=${PENDING:-0}"
+fi
+if [ "$NEW_AI" = yes ]; then
+  dk build --label "$LABEL=$SHA" -t "ssabangpalbang-ai:f104-$S12" "$W/ai" > "$STATUS/$SHA.build-ai.log" 2>&1 \
+    || fail "AI_BUILD_FAILED (see $SHA.build-ai.log)"
+  say "AI_IMAGE_STAGING=PASS"
+fi
+if changed admin; then
+  # Private preview: the build from CI is checked, not published.
+  dk exec "$JK" cat "/var/jenkins_home/f104-cd/admin/$SHA.tgz" | tar -xzf - -C "$W" || fail "ADMIN_PREVIEW_MISSING"
+  sh "$W/infra/nginx/install-admin-web.sh" check --dist "$W/dist" > "$STATUS/$SHA.admin-preview.log" 2>&1 \
+    || fail "ADMIN_PREVIEW_CHECK_FAILED (see $SHA.admin-preview.log)"
+  mkdir -p "$CD/admin-preview"; rm -rf "$CD/admin-preview/dist"; cp -R "$W/dist" "$CD/admin-preview/dist"; echo "$SHA" > "$CD/admin-preview/SHA"
+  say "ADMIN_PREVIEW_STAGING=PASS (not published)"
+fi
+
+if [ "${PENDING:-0}" != 0 ]; then
+  R=$CD/predeploy-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p "$R"
+  dk exec "$PG" sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc --no-owner --no-acl --exclude-table-data=public.identity_verification_request' > "$R/prod.dump" \
+    || fail "BACKUP_FAILED"
+  [ -s "$R/prod.dump" ] || fail "BACKUP_EMPTY"
+  (cd "$R" && sha256sum prod.dump > prod.dump.sha256)
+  PASS=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  printf 'POSTGRES_USER=postgres\nPOSTGRES_DB=rehearsal\nPOSTGRES_PASSWORD=%s\n' "$PASS" > "$W/pg.env"
+  printf 'FLYWAY_URL=jdbc:postgresql://127.0.0.1:5432/rehearsal\nFLYWAY_USER=postgres\nFLYWAY_PASSWORD=%s\n' "$PASS" > "$W/flyway.env"
+  TMP_PG=f104-rehearsal-$S12
+  dk rm -f -v "$TMP_PG" >/dev/null 2>&1 || true
+  dk run -d --name "$TMP_PG" --network none --env-file "$W/pg.env" "$(image_of $PG)" >/dev/null
+  READY=no
+  for _ in $(seq 60); do
+    if dk exec "$TMP_PG" pg_isready -q -h 127.0.0.1 -U postgres -d rehearsal; then READY=yes; break; fi; sleep 2
+  done
+  [ "$READY" = yes ] || fail "REHEARSAL_DB_NOT_READY"
+  dk exec -i "$TMP_PG" pg_restore -U postgres -d rehearsal --no-owner --no-acl --exit-on-error < "$R/prod.dump" 2> "$STATUS/$SHA.rehearsal.log" \
+    || fail "REHEARSAL_RESTORE_FAILED (see $SHA.rehearsal.log)"
+  chmod -R a+rX "$W/backend/src/main/resources/db/migration"
+  tar -cf - -C "$W/backend/src/main/resources/db/migration" . > "$W/sql.tar"
+  # SQL is copied into the container instead of mounted, so private folders stay private.
+  dk create --name "$TMP_PG-flyway" --network "container:$TMP_PG" --env-file "$W/flyway.env" "$FLYWAY_IMAGE" \
+    -locations=filesystem:/flyway/sql -validateOnMigrate=true -baselineOnMigrate=false -outOfOrder=false migrate >/dev/null
+  dk cp - "$TMP_PG-flyway:/flyway/sql" < "$W/sql.tar"
+  RC=0; dk start -a "$TMP_PG-flyway" >> "$STATUS/$SHA.rehearsal.log" 2>&1 || RC=$?
+  dk rm -f "$TMP_PG-flyway" >/dev/null 2>&1 || true
+  [ "$RC" = 0 ] || fail "REHEARSAL_MIGRATE_FAILED (see $SHA.rehearsal.log)"
+  dk rm -f -v "$TMP_PG" >/dev/null 2>&1 || true; TMP_PG=""
+  say "backup and migration rehearsal OK ($R)"
+fi
+
+OLD_APP=$(image_of $APP); OLD_AI=$(image_of $AI)
+pins() { printf 'services:\n  app:\n    image: %s\n  ai:\n    image: %s\n' "$1" "$2" > "$PINS.tmp"; mv "$PINS.tmp" "$PINS"; }
+healthy() { # container image seconds
+  local want i
+  want=$(dk image inspect --format '{{.Id}}' "$2")
+  for i in $(seq $(( $3 / 5 ))); do
+    if [ "$(dk inspect --format '{{.State.Health.Status}} {{.Image}}' "$1" 2>/dev/null || true)" = "healthy $want" ]; then return 0; fi
+    sleep 5
+  done
+  return 1
+}
+up() { "$COMPOSE" up -d --no-build --no-deps "$1" </dev/null >> "$STATUS/$SHA.deploy.log" 2>&1; }
+rollback() { # service container
+  dk logs --tail 400 "$2" > "$STATUS/$SHA.$1-container.log" 2>&1 || true
+  pins "$OLD_APP" "$OLD_AI"
+  local result=PASS
+  if [ "$NEW_APP" = yes ]; then up app && healthy $APP "$OLD_APP" 360 || result=FAIL; fi
+  if [ "$NEW_AI" = yes ]; then up ai && healthy $AI "$OLD_AI" 900 || result=FAIL; fi
+  fail "$1 did not become healthy, ROLLBACK=$result (see $SHA.$1-container.log)"
+}
+IMG_APP=$OLD_APP; IMG_AI=$OLD_AI
+if [ "$NEW_APP" = yes ]; then IMG_APP=ssabangpalbang-backend:f104-$S12; fi
+if [ "$NEW_AI" = yes ]; then IMG_AI=ssabangpalbang-ai:f104-$S12; fi
+pins "$IMG_APP" "$IMG_AI"
+if [ "$NEW_APP" = yes ]; then
+  up app && healthy $APP "$IMG_APP" 360 || rollback app $APP
+  PUB=000
+  for _ in 1 2 3 4 5 6; do
+    PUB=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$PUBLIC" || true); if [ "$PUB" = 200 ]; then break; fi; sleep 5
+  done
+  [ "$PUB" = 200 ] || rollback app $APP
+fi
+if [ "$NEW_AI" = yes ]; then up ai && healthy $AI "$IMG_AI" 900 || rollback ai $AI; fi
+finish
+say "AUTO_LIVE_RELEASE=PASS SHA=$SHA app=$IMG_APP ai=$IMG_AI"
+
+# Keep the five newest images of each service (the previous one stays available for rollback).
+for repo in ssabangpalbang-backend ssabangpalbang-ai; do
+  dk images --format '{{.Repository}}:{{.Tag}}' "$repo" | grep ':f104-' | tail -n +6 \
+    | while read -r old; do dk image rm "$old" >/dev/null 2>&1 || true; done || true
+done

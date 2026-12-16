@@ -1,0 +1,14 @@
+#!/bin/sh
+# MR code runs on the f104-mr-verify network: allow the internet and DNS, block the EC2 metadata service and
+# private addresses (docs/ops/F104_MR_VERIFY.md 3-1). Safe to run again.
+set -eu
+NET=f104-mr-verify
+docker network inspect "$NET" >/dev/null 2>&1 || docker network create --driver bridge \
+  -o com.docker.network.bridge.enable_icc=false "$NET" >/dev/null
+SUBNET=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NET")
+iptables -N F104-CI 2>/dev/null || iptables -F F104-CI
+iptables -A F104-CI -p udp --dport 53 -j RETURN
+iptables -A F104-CI -p tcp --dport 53 -j RETURN
+for d in 169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do iptables -A F104-CI -d "$d" -j REJECT; done
+iptables -C DOCKER-USER -s "$SUBNET" -j F104-CI 2>/dev/null || iptables -I DOCKER-USER -s "$SUBNET" -j F104-CI
+echo "F104_CI_FIREWALL=ON SUBNET=$SUBNET"

@@ -1,0 +1,46 @@
+# ${NAME} values are files in /run/secrets (host: ~/.config/ssabangpalbang-f104/jenkins/secrets, mode 600).
+jenkins:
+  systemMessage: "F104 CI. Installed by infra/ci/jenkins/install.sh. Reachable only through an SSH tunnel."
+  # develop CI, MR verification and the every-minute Flyway guard must not wait for each other.
+  numExecutors: 3
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+        - id: "admin"
+          password: "${F104_JENKINS_ADMIN_PASSWORD}"
+  authorizationStrategy:
+    loggedInUsersCanDoAnything:
+      allowAnonymousRead: false
+  globalNodeProperties:
+    - envVars:
+        env:
+          - key: "MR_VERIFY_AUTO"
+            value: "true"
+          - key: "MR_VERIFY_HEALTH_CONTAINERS"
+            value: "ssabangpalbang-prod-app-1 ssabangpalbang-prod-ai-1"
+          - key: "FLYWAY_GUARD_AUTHOR_ID"
+            value: "${F104_GUARD_AUTHOR_ID}"
+unclassified:
+  location:
+    url: "http://127.0.0.1:18081/"
+credentials:
+  system:
+    domainCredentials:
+      - credentials:
+          - usernamePassword:
+              scope: GLOBAL
+              id: "f104-gitlab-readonly"
+              description: "GitLab deploy token (read_repository)"
+              username: "${F104_GIT_USER}"
+              password: "${F104_GIT_TOKEN}"
+          - string:
+              scope: GLOBAL
+              id: "f104-gitlab-status-token"
+              description: "S15P31F104-278 f104-mr-verify commit status"
+              secret: "${F104_STATUS_TOKEN}"
+          - string:
+              scope: GLOBAL
+              id: "f104-gitlab-migration-status"
+              description: "S15P31F104-280 flyway-guard commit status"
+              secret: "${F104_GUARD_TOKEN}"
