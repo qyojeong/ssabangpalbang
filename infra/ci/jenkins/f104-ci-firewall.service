@@ -1,0 +1,10 @@
+[Unit]
+Description=F104 CI network limits
+After=docker.service
+Requires=docker.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/f104-ci-firewall
+[Install]
+WantedBy=multi-user.target
