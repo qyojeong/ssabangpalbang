@@ -94,3 +94,17 @@ def test_unsupported_provider_is_rejected(monkeypatch) -> None:
 
     with pytest.raises(ValueError, match="STT_PROVIDER"):
         SttSettings.from_env()
+
+
+def test_zero_max_audio_seconds_means_no_limit(monkeypatch) -> None:
+    # infra/docker-compose.prod.yml always passes the variable, 0 by default.
+    monkeypatch.setenv("STT_MAX_AUDIO_SECONDS", "0")
+
+    assert SttSettings.from_env().max_audio_seconds == 0
+
+
+def test_negative_max_audio_seconds_is_rejected(monkeypatch) -> None:
+    monkeypatch.setenv("STT_MAX_AUDIO_SECONDS", "-1")
+
+    with pytest.raises(ValueError, match="STT_MAX_AUDIO_SECONDS"):
+        SttSettings.from_env()
